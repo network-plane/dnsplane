@@ -594,15 +594,6 @@ func (c *Config) applyDefaults(configDir string) {
 	}
 }
 
-func appendIfMissing(paths []string, candidate string) []string {
-	for _, existing := range paths {
-		if existing == candidate {
-			return paths
-		}
-	}
-	return append(paths, candidate)
-}
-
 func ensureAbsolutePath(configDir, value, fallbackName string) string {
 	value = strings.TrimSpace(value)
 	if value == "" {

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 )
 
 // Write replaces path with data using a same-directory temp file, fsync, and atomic rename.
@@ -50,6 +51,9 @@ func Write(path string, data []byte, perm os.FileMode) error {
 }
 
 func syncDir(dir string) error {
+	if runtime.GOOS == "windows" {
+		return nil // Windows cannot fsync a directory (access denied); the file itself is already synced
+	}
 	d, err := os.Open(dir) // #nosec G304 -- directory from config path parent
 	if err != nil {
 		return err
