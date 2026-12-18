@@ -179,6 +179,8 @@ See **[dnsplane.example.json](dnsplane.example.json)** for every key and default
 | `local_records_enabled` | **Default `true`.** If `false`, **dnsrecords are not used for DNS answers** (forward-only to upstreams + fallback). Records still load for API/TUI unless you use read-only/cluster modes. **`localhost`** is still answered locally (RFC 6761). |
 | `min_cache_ttl_seconds` | Floor for cached TTL (default `600`; `0` = use upstream TTL). |
 | `stale_while_revalidate` | Serve stale entries (TTL=1) while refreshing in background. |
+| `cache_reuse_seconds` | **Default `10`.** A cached record requested again within this many seconds of the previous request is served without asking the upstreams; each such request extends the window. `0` = ask the upstreams on every request. Does not apply to "no such name" / "no such record" answers, which are always checked again. |
+| `cache_hard_refresh_seconds` | **Default `3600` (1 hour).** Longest a cached record may go without asking the upstreams, however often it is requested. An entry that expires sooner (its TTL or `min_cache_ttl_seconds`) is refreshed then. |
 | `cache_warm_enabled`, `cache_warm_interval_seconds` | Keep-alive self-query (defaults: on, every 10s). |
 | `cache_compact_enabled`, `cache_compact_interval_seconds` | Periodic removal of expired cache rows from memory + persist (defaults: on, every 1800s / 30m; interval minimum 60s). No effect if `cache_records` is false. |
 | `pretty_json` | **Default `false`.** If `true`, writes **indented** JSON for `dnsservers.json`, `dnsrecords.json` (file source), and `dnscache.json`. If `false`, writes **compact** JSON (less CPU and I/O on large caches). Does not affect `dnsplane.json` itself (the main config file is always written indented when saved). |

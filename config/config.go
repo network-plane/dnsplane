@@ -176,6 +176,12 @@ type Config struct {
 	// StaleWhileRevalidate when true serves expired cache entries immediately (with TTL=1) while
 	// refreshing from upstream in the background. Eliminates latency spikes on cache expiry.
 	StaleWhileRevalidate bool `json:"stale_while_revalidate,omitempty"`
+	// CacheReuseSeconds: while a cached record keeps being requested within this many seconds of the previous
+	// request (or of the upstream answer), it is served without asking the upstreams. Default 10; 0 always asks.
+	CacheReuseSeconds int `json:"cache_reuse_seconds"`
+	// CacheHardRefreshSeconds is the longest a cached record may go without asking the upstreams, however often
+	// it is requested. Default 3600 (1 hour).
+	CacheHardRefreshSeconds int `json:"cache_hard_refresh_seconds"`
 	// CacheWarmEnabled runs a background self-query to keep the Go process hot (CPU caches, memory pages).
 	// Prevents cold-start latency spikes after idle periods. Default true.
 	CacheWarmEnabled bool `json:"cache_warm_enabled,omitempty"`
@@ -412,6 +418,8 @@ func defaultConfig(baseDir string) *Config {
 		},
 		MinCacheTTLSeconds:          600,
 		StaleWhileRevalidate:        true,
+		CacheReuseSeconds:           10,
+		CacheHardRefreshSeconds:     3600,
 		CacheWarmEnabled:            true,
 		CacheWarmIntervalSeconds:    10,
 		CacheCompactEnabled:         true,
@@ -464,6 +472,12 @@ func (c *Config) applyDefaults(configDir string) {
 	}
 	if c.MinCacheTTLSeconds < 0 {
 		c.MinCacheTTLSeconds = 0
+	}
+	if c.CacheReuseSeconds < 0 {
+		c.CacheReuseSeconds = 0
+	}
+	if c.CacheHardRefreshSeconds < 1 {
+		c.CacheHardRefreshSeconds = 3600
 	}
 	if c.CacheWarmIntervalSeconds < 1 {
 		c.CacheWarmIntervalSeconds = 10
@@ -761,6 +775,13 @@ func (c *Config) UnmarshalJSON(data []byte) error {
 	}
 	if r, ok := raw["stale_while_revalidate"]; ok {
 		_ = json.Unmarshal(r, &c.StaleWhileRevalidate)
+	}
+	c.CacheReuseSeconds = 10 // default when the key is absent; an explicit 0 turns reuse off
+	if r, ok := raw["cache_reuse_seconds"]; ok {
+		_ = json.Unmarshal(r, &c.CacheReuseSeconds)
+	}
+	if r, ok := raw["cache_hard_refresh_seconds"]; ok {
+		_ = json.Unmarshal(r, &c.CacheHardRefreshSeconds)
 	}
 	if r, ok := raw["cache_warm_enabled"]; ok {
 		_ = json.Unmarshal(r, &c.CacheWarmEnabled)

@@ -29,6 +29,8 @@
   "cache_records": true,
   "min_cache_ttl_seconds": 600,
   "stale_while_revalidate": true,
+  "cache_reuse_seconds": 10,
+  "cache_hard_refresh_seconds": 3600,
   "cache_warm_enabled": true,
   "cache_warm_interval_seconds": 10,
   "cache_compact_enabled": true,
