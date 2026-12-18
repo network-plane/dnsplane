@@ -5,7 +5,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-GOSEC_VERSION="${GOSEC_VERSION:-v2.25.0}"
+GOSEC_VERSION="${GOSEC_VERSION:-v2.30.0}"
 GOBIN="$(go env GOPATH)/bin"
 GOSEC="${GOSEC:-$GOBIN/gosec}"
 

@@ -33,7 +33,7 @@ jobs:
 
       - name: Install and run gosec
         run: |
-          go install github.com/securego/gosec/v2/cmd/gosec@v2.25.0
+          go install github.com/securego/gosec/v2/cmd/gosec@v2.30.0
           extra=()
           if [[ -f .gosec.json ]]; then extra+=(-conf .gosec.json); fi
           "$(go env GOPATH)/bin/gosec" "${extra[@]}" -fmt text -sort ./...
