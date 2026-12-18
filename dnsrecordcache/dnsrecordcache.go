@@ -27,9 +27,9 @@ var (
 	ErrInvalidArgs   = errors.New("invalid arguments")
 )
 
-// Add a new record to the cache. minTTL overrides short upstream TTLs:
+// NewRecord builds the cache row for record. minTTL overrides short upstream TTLs:
 // the cache entry lives for max(original TTL, minTTL) seconds.
-func Add(cacheRecordsData []CacheRecord, record *dns.RR, minTTL uint32) []CacheRecord {
+func NewRecord(record *dns.RR, minTTL uint32) CacheRecord {
 	var value string
 
 	switch r := (*record).(type) {
@@ -56,16 +56,23 @@ func Add(cacheRecordsData []CacheRecord, record *dns.RR, minTTL uint32) []CacheR
 		ttl = minTTL
 	}
 
-	cacheRecord := CacheRecord{
+	now := time.Now()
+	return CacheRecord{
 		DNSRecord: dnsrecords.DNSRecord{
 			Name:  (*record).Header().Name,
 			Type:  dns.TypeToString[(*record).Header().Rrtype],
 			Value: value,
 			TTL:   ttl,
 		},
-		Expiry:    time.Now().Add(time.Duration(ttl) * time.Second),
-		Timestamp: time.Now(),
+		Expiry:    now.Add(time.Duration(ttl) * time.Second),
+		Timestamp: now,
+		LastQuery: now,
 	}
+}
+
+// Add a new record to the cache, or refresh the existing row with the same name, type and value.
+func Add(cacheRecordsData []CacheRecord, record *dns.RR, minTTL uint32) []CacheRecord {
+	cacheRecord := NewRecord(record, minTTL)
 
 	// Check if the record already exists in the cache
 	recordIndex := -1
@@ -82,9 +89,8 @@ func Add(cacheRecordsData []CacheRecord, record *dns.RR, minTTL uint32) []CacheR
 	if recordIndex != -1 {
 		cacheRecordsData[recordIndex].DNSRecord.TTL = cacheRecord.DNSRecord.TTL
 		cacheRecordsData[recordIndex].Expiry = cacheRecord.Expiry
-		cacheRecordsData[recordIndex].LastQuery = time.Now()
+		cacheRecordsData[recordIndex].LastQuery = cacheRecord.LastQuery
 	} else {
-		cacheRecord.LastQuery = time.Now()
 		cacheRecordsData = append(cacheRecordsData, cacheRecord)
 	}
 

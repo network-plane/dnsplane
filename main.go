@@ -43,7 +43,7 @@ const (
 )
 
 // Default release string for normal builds; RPM/DEB may override with -ldflags "-X main.appVersion=..." (see packaging/version.sh).
-var appVersion = "1.4.201"
+var appVersion = "1.4.213"
 
 var (
 	appState         = daemon.NewState()
@@ -369,7 +369,8 @@ func runServer(cmd *cobra.Command, args []string) error {
 					return
 				}
 				asyncLogQueue.Enqueue(func() {
-					dnsLogger.Debug("dns query",
+					dnsLogger.Debug(
+						"dns query",
 						"qname", qname,
 						"qtype", qtype,
 						"outcome", outcome,

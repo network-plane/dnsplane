@@ -2064,6 +2064,8 @@ func printAllServerConfig(settings config.Config) {
 	fmt.Println("  Behaviour:")
 	fmt.Printf("    cache_records:        %v\n", settings.CacheRecords)
 	fmt.Printf("    local_records_enabled: %v\n", settings.LocalRecordsEnabled)
+	fmt.Printf("    cache_reuse_seconds:        %d\n", settings.CacheReuseSeconds)
+	fmt.Printf("    cache_hard_refresh_seconds: %d\n", settings.CacheHardRefreshSeconds)
 	fmt.Printf("    cache_warm_enabled:          %v\n", settings.CacheWarmEnabled)
 	fmt.Printf("    cache_warm_interval_seconds: %d\n", settings.CacheWarmIntervalSeconds)
 	fmt.Printf("    cache_compact_enabled:          %v\n", settings.CacheCompactEnabled)
@@ -2360,6 +2362,20 @@ func applyConfigSetting(cfg *config.Config, setting, value string) (successMsg s
 		}
 		cfg.LocalRecordsEnabled = b
 		return fmt.Sprintf("local_records_enabled set to %v (dnsrecords ignored for DNS answers when false)", b), nil
+	case "cache_reuse_seconds":
+		n, e := strconv.Atoi(value)
+		if e != nil || n < 0 {
+			return "", fmt.Errorf("invalid cache_reuse_seconds: %s (must be integer >= 0)", value)
+		}
+		cfg.CacheReuseSeconds = n
+		return fmt.Sprintf("Cache reuse set to %d seconds (0 = always ask upstreams)", n), nil
+	case "cache_hard_refresh_seconds":
+		n, e := strconv.Atoi(value)
+		if e != nil || n < 1 {
+			return "", fmt.Errorf("invalid cache_hard_refresh_seconds: %s (must be integer >= 1)", value)
+		}
+		cfg.CacheHardRefreshSeconds = n
+		return fmt.Sprintf("Cache hard refresh set to %d seconds", n), nil
 	case "cache_warm_enabled":
 		b, e := strconv.ParseBool(value)
 		if e != nil {
@@ -2831,7 +2847,7 @@ func printServerSetUsage() {
 	fmt.Println("Usage: server set <setting> <value>")
 	fmt.Println("Description: Set a config setting in memory. Run 'server save' to write to the config file.")
 	fmt.Println("Example: server set apiport 8080")
-	fmt.Println("Settings: dns_port, api_port, fallback_ip, fallback_port, timeout, api, cache_records, local_records_enabled, cache_warm_enabled, cache_warm_interval_seconds, cache_compact_enabled, cache_compact_interval_seconds, stats_dashboard_enabled, full_stats, full_stats_dir, pprof_enabled, pprof_listen, pretty_json, server_socket, server_tcp, dnsservers_file, cache_file, records_source_location (or dnsrecords), records_source_type (file|url|git), auto_build_ptr_from_a, forward_ptr_queries, add_updates_records, log_dir, log_severity, log_rotation, log_rotation_size_mb, log_rotation_time_days, cluster_enabled, cluster_listen_addr, cluster_peers, cluster_auth_token, cluster_node_id, cluster_sync_interval_seconds, cluster_advertise_addr, cluster_replica_only, cluster_reject_local_writes, cluster_admin, cluster_admin_token, cluster_sync_policy, cluster_allowed_writer_node_ids, cluster_discovery_srv, cluster_discovery_interval_seconds; see README and docs/dnsplane.example.json for the full list.")
+	fmt.Println("Settings: dns_port, api_port, fallback_ip, fallback_port, timeout, api, cache_records, local_records_enabled, cache_reuse_seconds, cache_hard_refresh_seconds, cache_warm_enabled, cache_warm_interval_seconds, cache_compact_enabled, cache_compact_interval_seconds, stats_dashboard_enabled, full_stats, full_stats_dir, pprof_enabled, pprof_listen, pretty_json, server_socket, server_tcp, dnsservers_file, cache_file, records_source_location (or dnsrecords), records_source_type (file|url|git), auto_build_ptr_from_a, forward_ptr_queries, add_updates_records, log_dir, log_severity, log_rotation, log_rotation_size_mb, log_rotation_time_days, cluster_enabled, cluster_listen_addr, cluster_peers, cluster_auth_token, cluster_node_id, cluster_sync_interval_seconds, cluster_advertise_addr, cluster_replica_only, cluster_reject_local_writes, cluster_admin, cluster_admin_token, cluster_sync_policy, cluster_allowed_writer_node_ids, cluster_discovery_srv, cluster_discovery_interval_seconds; see README and docs/dnsplane.example.json for the full list.")
 	printHelpAliasesHint()
 }
 

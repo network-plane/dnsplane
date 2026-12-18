@@ -80,3 +80,33 @@ func TestApplyDefaults_DashboardResolutionLogCap(t *testing.T) {
 		t.Fatalf("DashboardResolutionLogCap = %d, want clamp 1000000", c3.DashboardResolutionLogCap)
 	}
 }
+
+func TestCacheReuseSettings(t *testing.T) {
+	for _, tc := range []struct {
+		in          string
+		reuse, hard int
+	}{
+		{`{}`, 10, 3600},
+		{`{"cache_reuse_seconds":0}`, 0, 3600},
+		{`{"cache_reuse_seconds":30,"cache_hard_refresh_seconds":600}`, 30, 600},
+	} {
+		var c Config
+		if err := json.Unmarshal([]byte(tc.in), &c); err != nil {
+			t.Fatal(err)
+		}
+		c.Normalize(t.TempDir())
+		out, err := json.Marshal(c) // a saved config must load back unchanged
+		if err != nil {
+			t.Fatal(err)
+		}
+		var back Config
+		if err := json.Unmarshal(out, &back); err != nil {
+			t.Fatal(err)
+		}
+		for _, got := range []Config{c, back} {
+			if got.CacheReuseSeconds != tc.reuse || got.CacheHardRefreshSeconds != tc.hard {
+				t.Fatalf("%s: want %d/%d, got %d/%d", tc.in, tc.reuse, tc.hard, got.CacheReuseSeconds, got.CacheHardRefreshSeconds)
+			}
+		}
+	}
+}

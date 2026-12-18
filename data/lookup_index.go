@@ -100,6 +100,34 @@ func (d *DNSResolverData) rebuildCacheIndexLocked() {
 	d.cacheRecordIdx = buildCacheRecordIndex(d.CacheRecords)
 }
 
+// replaceCacheRecordsLocked stores records and retires every other row sharing a name+type with them or with
+// the question, so a changed answer takes effect at once. Retired rows have a zero Expiry: lookups skip them,
+// later answers reuse them and compaction removes them. Requires d.mu held for writing.
+func (d *DNSResolverData) replaceCacheRecordsLocked(qname, recordType string, records []dnsrecordcache.CacheRecord) {
+	if d.cacheRecordIdx == nil {
+		d.rebuildCacheIndexLocked()
+	}
+	byKey := map[string][]dnsrecordcache.CacheRecord{dnsCacheIdxKey(qname, recordType): nil}
+	for _, cr := range records {
+		k := dnsCacheIdxKey(cr.DNSRecord.Name, cr.DNSRecord.Type)
+		byKey[k] = append(byKey[k], cr)
+	}
+	for k, fresh := range byKey {
+		rows := d.cacheRecordIdx[k]
+		for n, cr := range fresh {
+			if n < len(rows) {
+				d.CacheRecords[rows[n]] = cr
+				continue
+			}
+			d.cacheRecordIdx[k] = append(d.cacheRecordIdx[k], len(d.CacheRecords))
+			d.CacheRecords = append(d.CacheRecords, cr)
+		}
+		for n := len(fresh); n < len(rows); n++ {
+			d.CacheRecords[rows[n]].Expiry = time.Time{}
+		}
+	}
+}
+
 func (d *DNSResolverData) rebuildDNSRecordIndexLocked() {
 	d.dnsRecordIdx = buildDNSRecordIndex(d.DNSRecords)
 }
@@ -125,26 +153,7 @@ func (d *DNSResolverData) lookupCacheRRLocked(qname, recordType string, now time
 			ttl := uint32(rec.Expiry.Sub(now).Seconds())
 			return dnsRecordToRRForLookup(&rec.DNSRecord, ttl, nil), false
 		}
-		if stale && bestStale == nil {
-			bestStale = &rec.DNSRecord
-		}
-	}
-	for i := range d.CacheRecords {
-		rec := &d.CacheRecords[i]
-		if dnsrecords.NormalizeRecordNameKey(rec.DNSRecord.Name) != dnsrecords.NormalizeRecordNameKey(qname) {
-			continue
-		}
-		if dnsrecords.NormalizeRecordType(rec.DNSRecord.Type) != dnsrecords.NormalizeRecordType(recordType) {
-			continue
-		}
-		if strings.HasPrefix(rec.DNSRecord.Value, RRSetCachePrefix) {
-			continue
-		}
-		if now.Before(rec.Expiry) {
-			ttl := uint32(rec.Expiry.Sub(now).Seconds())
-			return dnsRecordToRRForLookup(&rec.DNSRecord, ttl, nil), false
-		}
-		if stale && bestStale == nil {
+		if stale && bestStale == nil && !rec.Expiry.IsZero() {
 			bestStale = &rec.DNSRecord
 		}
 	}
@@ -186,33 +195,7 @@ func (d *DNSResolverData) lookupRRSetCacheLocked(qname, recordType string, now t
 			}
 			return clipRRSetTTLs(rrs, ttl, false), false
 		}
-		if stale && bestStale == nil {
-			bestStale = cr
-		}
-	}
-	for i := range d.CacheRecords {
-		cr := &d.CacheRecords[i]
-		if dnsrecords.NormalizeRecordNameKey(cr.DNSRecord.Name) != dnsrecords.NormalizeRecordNameKey(qname) {
-			continue
-		}
-		if dnsrecords.NormalizeRecordType(cr.DNSRecord.Type) != rt {
-			continue
-		}
-		if !strings.HasPrefix(cr.DNSRecord.Value, RRSetCachePrefix) {
-			continue
-		}
-		rrs, ok := parseRRSetCacheValue(cr.DNSRecord.Value)
-		if !ok {
-			continue
-		}
-		if now.Before(cr.Expiry) {
-			ttl := uint32(cr.Expiry.Sub(now).Seconds())
-			if ttl == 0 {
-				ttl = 1
-			}
-			return clipRRSetTTLs(rrs, ttl, false), false
-		}
-		if stale && bestStale == nil {
+		if stale && bestStale == nil && !cr.Expiry.IsZero() {
 			bestStale = cr
 		}
 	}

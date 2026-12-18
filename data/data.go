@@ -41,7 +41,9 @@ type DNSResolverData struct {
 	BlockList             *adblock.BlockList
 	AdblockSources        []AdblockSource // loaded files/URLs and count per source (order preserved)
 	mu                    sync.RWMutex
+	negCache              negativeCache
 	persistCh             chan struct{}
+	persistStop           chan struct{} // closed by Close to skip the save delay
 	persistWg             sync.WaitGroup
 	persistCloseOnce      sync.Once
 	upstreamHealth        *UpstreamHealthTracker
@@ -214,6 +216,7 @@ func (d *DNSResolverData) Initialize() error {
 	d.Stats = DNSStats{ServerStartTime: time.Now()}
 
 	d.persistCh = make(chan struct{}, 1)
+	d.persistStop = make(chan struct{})
 	d.cacheCompactBump = make(chan struct{}, 1)
 	d.persistWg.Add(1)
 	go d.cachePersistWorker()
@@ -255,11 +258,23 @@ func (d *DNSResolverData) recordsRefreshLoop(interval time.Duration) {
 	}
 }
 
-// cachePersistWorker writes cache snapshots to disk when signaled. Handlers only update
-// memory and signal; disk I/O stays off the query path.
+// cachePersistDelay groups cache changes into one disk write instead of rewriting the file per change.
+const cachePersistDelay = 30 * time.Second
+
+// cachePersistWorker writes cache snapshots to disk when signaled, at most once per cachePersistDelay.
+// Handlers only update memory and signal; disk I/O stays off the query path.
 func (d *DNSResolverData) cachePersistWorker() {
 	defer d.persistWg.Done()
 	for range d.persistCh {
+		select {
+		case <-time.After(cachePersistDelay):
+		case <-d.persistStop:
+		}
+		// The snapshot below covers any change signaled during the delay.
+		select {
+		case <-d.persistCh:
+		default:
+		}
 		d.mu.RLock()
 		snapshot := copyCacheRecords(d.CacheRecords)
 		d.mu.RUnlock()
@@ -281,6 +296,7 @@ func (d *DNSResolverData) Close() {
 	}
 	d.persistCloseOnce.Do(func() {
 		if d.persistCh != nil {
+			close(d.persistStop)
 			close(d.persistCh)
 			d.persistWg.Wait()
 		}
@@ -346,6 +362,7 @@ func (d *DNSResolverData) UpdateServers(servers []dnsservers.DNSServer) {
 	d.mu.Lock()
 	d.DNSServers = servers
 	d.mu.Unlock()
+	d.negCache.clear() // other upstreams may know names the old ones did not
 	if err := SaveDNSServers(servers); err != nil {
 		resolverSlog().Error("failed to save DNS servers", "error", err)
 	}
@@ -420,6 +437,47 @@ func (d *DNSResolverData) ReadCacheRecords(fn func([]dnsrecordcache.CacheRecord)
 // UpdateCacheRecords updates the cache records
 func (d *DNSResolverData) UpdateCacheRecords(records []dnsrecordcache.CacheRecord) {
 	d.storeCacheRecords(records, true)
+}
+
+// ReplaceCacheRecords stores a fresh upstream answer for qname+recordType without copying or re-indexing the
+// cache, and retires older rows it supersedes. Empty records means the name or type no longer exists.
+func (d *DNSResolverData) ReplaceCacheRecords(qname, recordType string, records []dnsrecordcache.CacheRecord) {
+	d.mu.Lock()
+	d.replaceCacheRecordsLocked(qname, recordType, records)
+	d.mu.Unlock()
+	if len(records) > 0 {
+		d.negCache.remove(qname, recordType)
+	}
+	d.signalCachePersist()
+}
+
+// ReuseCachedAnswer reports whether a cached answer requested at now may stand without asking the upstreams:
+// the previous request or upstream answer is less than cache_reuse_seconds old, and the last upstream answer is
+// less than cache_hard_refresh_seconds old. When it may, the request is noted, which extends the reuse window.
+func (d *DNSResolverData) ReuseCachedAnswer(qname, recordType string, now time.Time) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	reuse := time.Duration(d.Settings.CacheReuseSeconds) * time.Second
+	if reuse <= 0 {
+		return false
+	}
+	hard := time.Duration(d.Settings.CacheHardRefreshSeconds) * time.Second
+	if hard <= 0 {
+		hard = time.Hour
+	}
+	ok := false
+	for _, i := range d.cacheRecordIdx[dnsCacheIdxKey(qname, recordType)] {
+		row := &d.CacheRecords[i]
+		// Timestamp is the last upstream answer, LastQuery the last request.
+		if !now.Before(row.Expiry) || now.Sub(row.Timestamp) >= hard || now.Sub(row.LastQuery) >= reuse {
+			continue
+		}
+		ok = true
+		if now.After(row.LastQuery) {
+			row.LastQuery = now
+		}
+	}
+	return ok
 }
 
 // UpdateCacheRecordsInMemory replaces cache records without writing to disk.
@@ -680,12 +738,20 @@ func (d *DNSResolverData) storeCacheRecords(records []dnsrecordcache.CacheRecord
 	d.CacheRecords = records
 	d.cacheRecordIdx = cacheIdx
 	d.mu.Unlock()
-	if persist && d.persistCh != nil {
-		select {
-		case d.persistCh <- struct{}{}:
-		default:
-			// Worker busy or already has a pending write; skip to avoid blocking DNS path
-		}
+	d.negCache.clear() // whole-cache replacement (clear, load) also drops cached negative answers
+	if persist {
+		d.signalCachePersist()
+	}
+}
+
+func (d *DNSResolverData) signalCachePersist() {
+	if d.persistCh == nil {
+		return
+	}
+	select {
+	case d.persistCh <- struct{}{}:
+	default:
+		// A write is already pending; skip to avoid blocking the DNS path
 	}
 }
 

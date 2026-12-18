@@ -31,10 +31,15 @@ type ErrorLogger func(msg string, keyValues ...any)
 type Store interface {
 	GetResolverSettings() data.DNSResolverSettings
 	GetRecords() []dnsrecords.DNSRecord
-	GetCacheRecords() []dnsrecordcache.CacheRecord
 	LookupLocalRRs(name, recordType string, autoBuildPTRFromA bool) []dns.RR
 	LookupCacheRR(name, recordType string) *dns.RR
-	UpdateCacheRecords([]dnsrecordcache.CacheRecord)
+	// ReplaceCacheRecords stores a fresh upstream answer and retires older rows it supersedes.
+	ReplaceCacheRecords(qname, recordType string, records []dnsrecordcache.CacheRecord)
+	// ReuseCachedAnswer reports whether a cached record is recent enough to skip asking the upstreams.
+	ReuseCachedAnswer(qname, recordType string, now time.Time) bool
+	// StoreNegativeAnswer / LookupNegativeAnswer cache NXDOMAIN and empty NOERROR answers.
+	StoreNegativeAnswer(qname, recordType string, rcode int, ns []dns.RR)
+	LookupNegativeAnswer(qname, recordType string) (rcode int, ns []dns.RR, ok bool)
 	GetServers() []dnsservers.DNSServer
 	GetBlockList() *adblock.BlockList
 	IncrementCacheHits()
@@ -86,6 +91,7 @@ type Resolver struct {
 	queryObserver   QueryObserver
 	upstreamTimeout time.Duration
 	dnssecSigner    *dnssecsign.Signer
+	refreshing      sync.Map // name+type keys with a refresh in flight
 }
 
 // New constructs a Resolver using the provided configuration.
@@ -165,7 +171,7 @@ func (r *Resolver) resolveFastPath(ctx context.Context, question dns.Question, r
 	// Local/cache first without loading settings — one RLock (TryFastLocalOrCache) instead of
 	// GetResolverSettings + TryFastLocalOrCache; matches the old dedicated A/cache hot path.
 	if !isPTR {
-		handled, loc, crr, crs, isStale := r.store.TryFastLocalOrCache(question.Name, recordType, false)
+		handled, loc, crr, crs, _ := r.store.TryFastLocalOrCache(question.Name, recordType, false)
 		if handled {
 			if len(loc) > 0 {
 				r.processCachedRecords(ctx, question, loc, response)
@@ -180,9 +186,7 @@ func (r *Resolver) resolveFastPath(ctx context.Context, question dns.Question, r
 				prep := safecast.DurationToUint64(time.Since(t0))
 				data.RecordResolverAResolve(data.PerfOutcomeCache, prep, prep, 0, 0, 0, qtypeKey)
 				r.observeQuery(ctx, question, "cache", "", rrOneLine(crs[0]), t0)
-				if isStale {
-					go r.backgroundRefresh(context.WithoutCancel(ctx), question)
-				}
+				r.refreshInBackground(ctx, question)
 				return
 			}
 			if crr != nil {
@@ -191,9 +195,7 @@ func (r *Resolver) resolveFastPath(ctx context.Context, question dns.Question, r
 				prep := safecast.DurationToUint64(time.Since(t0))
 				data.RecordResolverAResolve(data.PerfOutcomeCache, prep, prep, 0, 0, 0, qtypeKey)
 				r.observeQuery(ctx, question, "cache", "", rrOneLine(*crr), t0)
-				if isStale {
-					go r.backgroundRefresh(context.WithoutCancel(ctx), question)
-				}
+				r.refreshInBackground(ctx, question)
 				return
 			}
 		}
@@ -220,36 +222,19 @@ func (r *Resolver) resolveFastPath(ctx context.Context, question dns.Question, r
 	}
 
 	settings := r.store.GetResolverSettings()
-	allServers := r.store.GetServers()
-	dnsServers := dnsservers.GetUpstreamEndpointsForQuery(allServers, question.Name, true)
-	if len(dnsServers) > 0 {
-		dnsServers = dnsservers.AppendPerServerFallbacks(dnsServers, allServers)
-	}
-	useWhitelist := false
-	for _, s := range allServers {
-		if s.Active && dnsservers.ServerMatchesQuery(s, question.Name) {
-			useWhitelist = true
-			break
+	if settings.CacheRecords {
+		if rcode, ns, ok := r.store.LookupNegativeAnswer(question.Name, recordType); ok {
+			r.store.IncrementCacheHits()
+			response.Rcode = rcode
+			response.Ns = append(response.Ns, ns...)
+			prep := safecast.DurationToUint64(time.Since(t0))
+			data.RecordResolverAResolve(data.PerfOutcomeCache, prep, prep, 0, 0, 0, qtypeKey)
+			r.observeQuery(ctx, question, "cache", "", "no answer", t0)
+			r.refreshInBackground(ctx, question)
+			return
 		}
 	}
-	var fallbackEp dnsservers.UpstreamEndpoint
-	if !useWhitelist && settings.FallbackServerIP != "" && settings.FallbackServerPort != "" {
-		fallbackEp = dnsservers.FallbackEndpoint(settings.FallbackServerIP, settings.FallbackServerPort, settings.FallbackServerTransport)
-	}
-	serversToQuery := dnsServers
-	if fallbackEp.Addr != "" {
-		already := false
-		for _, s := range dnsServers {
-			if s.HealthKey() == fallbackEp.HealthKey() {
-				already = true
-				break
-			}
-		}
-		if !already {
-			serversToQuery = append(append([]dnsservers.UpstreamEndpoint(nil), dnsServers...), fallbackEp)
-		}
-	}
-	serversToQuery = r.store.FilterHealthyUpstreamEndpoints(serversToQuery)
+	serversToQuery := r.upstreamsFor(question, settings)
 	nUp := len(serversToQuery)
 
 	ctx, cancel := context.WithTimeout(ctx, r.upstreamTimeout)
@@ -288,10 +273,9 @@ func (r *Resolver) resolveFastPath(ctx context.Context, question dns.Question, r
 				r.log("Query: %s, Error querying DNS server (%s): %v\n", question.Name, srv.String(), err)
 			}
 			up := &upstreamResult{endpoint: srv, msg: resp, err: err}
-			select {
-			case ch <- parMsg{kind: parKindUpstream, up: up, elapsed: time.Since(t0)}:
-			case <-ctx.Done():
-			}
+			// ch has room for every sender, so this never blocks. Always deliver: the receive loop
+			// counts upstream results and would wait forever for a dropped one.
+			ch <- parMsg{kind: parKindUpstream, up: up, elapsed: time.Since(t0)}
 		}()
 	}
 
@@ -299,6 +283,7 @@ func (r *Resolver) resolveFastPath(ctx context.Context, question dns.Question, r
 	var localNs, cacheNs uint64
 	var cacheHit *dns.RR
 	var firstUp *upstreamResult
+	var negative *dns.Msg // NXDOMAIN or empty NOERROR, used only when no upstream has an answer
 	var maxUpNs uint64
 	var upMu sync.Mutex
 	upstreamSeen := 0
@@ -343,6 +328,11 @@ func (r *Resolver) resolveFastPath(ctx context.Context, question dns.Question, r
 					firstUp = pr.up
 				}
 				upMu.Unlock()
+			} else if pr.up != nil && pr.up.err == nil && isNegativeAnswer(pr.up.msg) {
+				// Prefer "name exists, no such type" over NXDOMAIN when upstreams disagree.
+				if negative == nil || (negative.Rcode == dns.RcodeNameError && pr.up.msg.Rcode == dns.RcodeSuccess) {
+					negative = pr.up.msg
+				}
 			}
 		}
 
@@ -360,6 +350,7 @@ func (r *Resolver) resolveFastPath(ctx context.Context, question dns.Question, r
 			p := prepNs()
 			recordPerf(data.PerfOutcomeCache, safecast.DurationToUint64(time.Since(t0)), p, maxUpNs, 0)
 			r.observeQuery(ctx, question, "cache", "", rrOneLine(*cacheHit), t0)
+			r.refreshInBackground(ctx, question)
 			return
 		}
 		if localDone && cacheDone && cacheHit == nil && firstUp != nil {
@@ -377,6 +368,13 @@ func (r *Resolver) resolveFastPath(ctx context.Context, question dns.Question, r
 		}
 		if localDone && cacheDone && cacheHit == nil && upstreamSeen == upstreamTotal && firstUp == nil {
 			cancel()
+			if negative != nil {
+				response.Rcode = negative.Rcode
+				response.Ns = append(response.Ns, negative.Ns...)
+				if settings.CacheRecords {
+					r.store.StoreNegativeAnswer(question.Name, recordType, negative.Rcode, negative.Ns)
+				}
+			}
 			r.log("Query: %s, No response\n", question.Name)
 			recordPerf(data.PerfOutcomeNone, safecast.DurationToUint64(time.Since(t0)), prepNs(), maxUpNs, 0)
 			r.observeQuery(ctx, question, "none", "", "no answer", t0)
@@ -444,7 +442,22 @@ func (r *Resolver) processCachedRecords(ctx context.Context, question dns.Questi
 			r.log("  %s\n", rr.String())
 		}
 	}
-	cacheDNSResponse(r.store, cachedRecords)
+}
+
+// isNegativeAnswer reports a complete upstream reply saying the name or record type does not exist.
+func isNegativeAnswer(msg *dns.Msg) bool {
+	if msg == nil || msg.Truncated || len(msg.Answer) > 0 {
+		return false
+	}
+	if msg.Rcode != dns.RcodeSuccess && msg.Rcode != dns.RcodeNameError {
+		return false
+	}
+	for _, rr := range msg.Ns {
+		if _, ok := rr.(*dns.SOA); ok {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *Resolver) processCacheRecord(question dns.Question, cachedRecord *dns.RR, response *dns.Msg) {
@@ -481,7 +494,31 @@ func shouldCacheRRSetForQuestion(q dns.Question, answer []dns.RR) bool {
 	return ok
 }
 
-func cacheSyntheticRRSetAnswer(store Store, question dns.Question, answer []dns.RR) {
+// rrSetCacheRecord builds the row holding the full answer (e.g. CNAME chain + A) for the question.
+func rrSetCacheRecord(question dns.Question, answer []dns.RR, minTTL uint32) dnsrecordcache.CacheRecord {
+	var ttl uint32
+	for _, rr := range answer {
+		t := rr.Header().Ttl
+		if ttl == 0 || t < ttl {
+			ttl = t
+		}
+	}
+	ttl = max(ttl, minTTL)
+	now := time.Now()
+	return dnsrecordcache.CacheRecord{
+		DNSRecord: dnsrecords.DNSRecord{
+			Name:  question.Name,
+			Type:  dns.TypeToString[question.Qtype],
+			Value: data.BuildRRSetCacheValue(answer),
+			TTL:   ttl,
+		},
+		Expiry:    now.Add(time.Duration(ttl) * time.Second),
+		Timestamp: now,
+		LastQuery: now,
+	}
+}
+
+func cacheUpstreamAnswerAfterSuccess(store Store, question dns.Question, answer []dns.RR) {
 	if store == nil || len(answer) == 0 {
 		return
 	}
@@ -493,110 +530,115 @@ func cacheSyntheticRRSetAnswer(store Store, question dns.Question, answer []dns.
 	if settings.MinCacheTTLSeconds == 0 {
 		minTTL = 600
 	}
-	var ttl uint32
-	for _, rr := range answer {
-		t := rr.Header().Ttl
-		if ttl == 0 || t < ttl {
-			ttl = t
-		}
+	rows := make([]dnsrecordcache.CacheRecord, 0, len(answer)+1)
+	for i := range answer {
+		rows = append(rows, dnsrecordcache.NewRecord(&answer[i], minTTL))
 	}
-	if ttl == 0 {
-		ttl = minTTL
+	if shouldCacheRRSetForQuestion(question, answer) {
+		rows = append(rows, rrSetCacheRecord(question, answer, minTTL))
 	}
-	if minTTL > 0 && ttl < minTTL {
-		ttl = minTTL
+	store.ReplaceCacheRecords(question.Name, dns.TypeToString[question.Qtype], rows)
+}
+
+// upstreamsFor returns every upstream to ask for question: matching servers, their fallbacks and the global fallback.
+func (r *Resolver) upstreamsFor(question dns.Question, settings data.DNSResolverSettings) []dnsservers.UpstreamEndpoint {
+	allServers := r.store.GetServers()
+	dnsServers := dnsservers.GetUpstreamEndpointsForQuery(allServers, question.Name, true)
+	if len(dnsServers) > 0 {
+		dnsServers = dnsservers.AppendPerServerFallbacks(dnsServers, allServers)
 	}
-	rt := dns.TypeToString[question.Qtype]
-	cr := dnsrecordcache.CacheRecord{
-		DNSRecord: dnsrecords.DNSRecord{
-			Name:  question.Name,
-			Type:  rt,
-			Value: data.BuildRRSetCacheValue(answer),
-			TTL:   ttl,
-		},
-		Expiry:    time.Now().Add(time.Duration(ttl) * time.Second),
-		Timestamp: time.Now(),
-		LastQuery: time.Now(),
-	}
-	cache := store.GetCacheRecords()
-	nameKey := dnsrecords.NormalizeRecordNameKey(question.Name)
-	idx := -1
-	for i := range cache {
-		if dnsrecords.NormalizeRecordNameKey(cache[i].DNSRecord.Name) != nameKey {
-			continue
-		}
-		if cache[i].DNSRecord.Type != rt {
-			continue
-		}
-		if strings.HasPrefix(cache[i].DNSRecord.Value, data.RRSetCachePrefix) {
-			idx = i
+	useWhitelist := false
+	for _, s := range allServers {
+		if s.Active && dnsservers.ServerMatchesQuery(s, question.Name) {
+			useWhitelist = true
 			break
 		}
 	}
-	if idx >= 0 {
-		cache[idx].DNSRecord = cr.DNSRecord
-		cache[idx].Expiry = cr.Expiry
-		cache[idx].LastQuery = cr.LastQuery
-	} else {
-		cache = append(cache, cr)
+	var fallbackEp dnsservers.UpstreamEndpoint
+	if !useWhitelist && settings.FallbackServerIP != "" && settings.FallbackServerPort != "" {
+		fallbackEp = dnsservers.FallbackEndpoint(settings.FallbackServerIP, settings.FallbackServerPort, settings.FallbackServerTransport)
 	}
-	store.UpdateCacheRecords(cache)
+	serversToQuery := dnsServers
+	if fallbackEp.Addr != "" {
+		already := false
+		for _, s := range dnsServers {
+			if s.HealthKey() == fallbackEp.HealthKey() {
+				already = true
+				break
+			}
+		}
+		if !already {
+			serversToQuery = append(append([]dnsservers.UpstreamEndpoint(nil), dnsServers...), fallbackEp)
+		}
+	}
+	return r.store.FilterHealthyUpstreamEndpoints(serversToQuery)
 }
 
-func cacheUpstreamAnswerAfterSuccess(store Store, question dns.Question, answer []dns.RR) {
-	cacheDNSResponse(store, answer)
-	if shouldCacheRRSetForQuestion(question, answer) {
-		cacheSyntheticRRSetAnswer(store, question, answer)
+// refreshInBackground asks the upstreams after a cached reply, so the next request sees the current answer.
+// Only one refresh per name and type runs at a time, and none while ReuseCachedAnswer lets the record stand.
+// Cached "does not exist" answers are never reused that way: they are always checked again.
+func (r *Resolver) refreshInBackground(ctx context.Context, question dns.Question) {
+	key := strings.ToLower(question.Name) + "\x00" + perfQTypeString(question)
+	if _, busy := r.refreshing.LoadOrStore(key, struct{}{}); busy {
+		return
 	}
+	now := time.Now()
+	go func() {
+		defer r.refreshing.Delete(key)
+		if r.store.ReuseCachedAnswer(question.Name, perfQTypeString(question), now) {
+			return
+		}
+		r.refresh(context.WithoutCancel(ctx), question)
+	}()
 }
 
-func cacheDNSResponse(store Store, rrs []dns.RR) {
-	if store == nil || len(rrs) == 0 {
+// refresh queries all upstreams in parallel and caches the first usable answer. A "does not exist" result
+// replaces the cached answer only when every upstream agrees, so an outage never discards a good entry.
+func (r *Resolver) refresh(ctx context.Context, question dns.Question) {
+	if r.upstream == nil {
 		return
 	}
-	settings := store.GetResolverSettings()
-	if !settings.CacheRecords {
-		return
-	}
-	minTTL := safecast.IntToUint32Clamp(settings.MinCacheTTLSeconds)
-	if settings.MinCacheTTLSeconds == 0 {
-		minTTL = 600
-	}
-	cache := store.GetCacheRecords()
-	for i := range rrs {
-		rr := rrs[i]
-		cache = dnsrecordcache.Add(cache, &rr, minTTL)
-	}
-	store.UpdateCacheRecords(cache)
-}
-
-// backgroundRefresh queries upstream for a stale cache entry and updates the cache.
-func (r *Resolver) backgroundRefresh(detachCtx context.Context, question dns.Question) {
-	if r == nil || r.store == nil || r.upstream == nil {
-		return
+	if (question.Qtype == dns.TypeA || question.Qtype == dns.TypeAAAA) && r.checkBlocked(question) {
+		return // let the cached entry expire so the block takes effect
 	}
 	settings := r.store.GetResolverSettings()
-	allServers := r.store.GetServers()
-	servers := dnsservers.GetUpstreamEndpointsForQuery(allServers, question.Name, true)
+	servers := r.upstreamsFor(question, settings)
 	if len(servers) == 0 {
-		if settings.FallbackServerIP != "" && settings.FallbackServerPort != "" {
-			servers = []dnsservers.UpstreamEndpoint{
-				dnsservers.FallbackEndpoint(settings.FallbackServerIP, settings.FallbackServerPort, settings.FallbackServerTransport),
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, r.upstreamTimeout)
+	defer cancel()
+	replies := make(chan *dns.Msg, len(servers))
+	for _, srv := range servers {
+		go func() {
+			msg, err := r.upstream.Query(ctx, question, srv)
+			if err != nil {
+				msg = nil
+			}
+			replies <- msg
+		}()
+	}
+	var negative *dns.Msg
+	negatives := 0
+	for range servers {
+		msg := <-replies
+		if msg != nil && msg.Rcode == dns.RcodeSuccess && len(msg.Answer) > 0 {
+			if _, bogus := dnssecvalidate.ApplyToUpstreamAnswer(nil, msg, question, settings); !bogus {
+				cacheUpstreamAnswerAfterSuccess(r.store, question, msg.Answer)
+			}
+			return
+		}
+		if isNegativeAnswer(msg) {
+			negatives++
+			if negative == nil || msg.Rcode == dns.RcodeSuccess {
+				negative = msg
 			}
 		}
 	}
-	servers = r.store.FilterHealthyUpstreamEndpoints(servers)
-	if len(servers) == 0 {
-		return
-	}
-	ctx, cancel := context.WithTimeout(detachCtx, r.upstreamTimeout)
-	defer cancel()
-	for _, srv := range servers {
-		resp, err := r.upstream.Query(ctx, question, srv)
-		if err == nil && resp != nil && resp.Rcode == dns.RcodeSuccess && len(resp.Answer) > 0 {
-			cacheUpstreamAnswerAfterSuccess(r.store, question, resp.Answer)
-			return
-		}
+	if negative != nil && negatives == len(servers) {
+		recordType := perfQTypeString(question)
+		r.store.StoreNegativeAnswer(question.Name, recordType, negative.Rcode, negative.Ns)
+		r.store.ReplaceCacheRecords(question.Name, recordType, nil)
 	}
 }
 
