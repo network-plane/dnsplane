@@ -29,6 +29,9 @@ jobs:
 
     container:
       image: ${{ matrix.image }}
+      # rockylinux:9 sets no PATH, so once setup-go adds Go to it nothing else (even sh) is found.
+      env:
+        PATH: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
     steps:
       - name: Checkout
