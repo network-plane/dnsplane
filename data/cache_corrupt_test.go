@@ -32,7 +32,7 @@ func TestLoadCacheRecordsCorruptStartsEmpty(t *testing.T) {
 	if err != nil {
 		t.Fatalf("corrupt cache should not error: %v", err)
 	}
-	if rec != nil && len(rec) != 0 {
+	if len(rec) != 0 {
 		t.Fatalf("expected nil or empty cache, got %d", len(rec))
 	}
 }
