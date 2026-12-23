@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -104,6 +105,11 @@ func resolveDataPath(value, defaultFileName, cwd string) string {
 	return value
 }
 
+// exitCode is returned by commands that have printed their own result and only need an exit status.
+type exitCode int
+
+func (c exitCode) Error() string { return fmt.Sprintf("exit status %d", int(c)) }
+
 func main() {
 	if mousetrap.StartedByExplorer() {
 		fmt.Fprintln(os.Stderr, "Please check the configuration in the repo.")
@@ -112,6 +118,10 @@ func main() {
 	rootCmd.Version = fmt.Sprintf("DNS Resolver %s", appVersion)
 	rootCmd.SetVersionTemplate("{{.Version}}\n")
 	if err := rootCmd.Execute(); err != nil {
+		var code exitCode
+		if errors.As(err, &code) { // the command already printed its result
+			os.Exit(int(code))
+		}
 		slog.Default().Error("command failed", "error", err)
 		os.Exit(1)
 	}
@@ -121,22 +131,80 @@ func init() {
 	rootCmd.AddCommand(serverCmd, clientCmd)
 	defaultSocketPath = config.DefaultClientSocketPath()
 
-	// Server flags
-	serverCmd.Flags().String("config", "", "Path to config file (default: standard search order)")
-	serverCmd.Flags().String("port", "53", "Port for DNS server")
-	serverCmd.Flags().String("apiport", "8080", "Port for the REST API")
-	serverCmd.Flags().Bool("api", false, "Enable the REST API")
-	serverCmd.Flags().String("dnsservers", "", "Path to dnsservers.json file (overrides config)")
-	serverCmd.Flags().String("dnsrecords", "", "Path to dnsrecords.json file (overrides config)")
-	serverCmd.Flags().String("cache", "", "Path to dnscache.json file (overrides config)")
-	serverCmd.Flags().String("server-socket", defaultSocketPath, "Path to UNIX domain socket for the daemon listener")
-	serverCmd.Flags().String("server-tcp", defaultTCPTerminalAddr, "TCP address for remote TUI clients")
+	clientCmd.Long = fmt.Sprintf(`Connect to a running dnsplane server (TUI client)
+
+The server can be given as:
+  (nothing)       the default socket, %s
+  /path/to/socket a UNIX socket path
+  host[:port]     a TCP address, port %s if not given`, defaultSocketPath, defaultClientTCPPort)
+	clientCmd.Example = `  dnsplane client
+  dnsplane client /path/to/dnsplane.socket
+  dnsplane client 192.168.178.22
+  dnsplane client 192.168.178.22:8053`
+
+	addServerFlags(serverCmd)
+	initServerCheckCmd()
+	initServerStatusCmd()
 
 	// Client flags
 	clientCmd.Flags().String("log-file", "", "Path to log file or directory for client (writes dnsplaneclient.log when set)")
 	clientCmd.Flags().Bool("kill", false, "Disconnect the current TUI client and take over the session")
 
 	api.SetAppVersion(appVersion)
+}
+
+// addServerFlags adds the flags that decide what the server runs with. "server" and "server check" share them, so
+// check always tests what the server would use.
+func addServerFlags(cmd *cobra.Command) {
+	cmd.Flags().String("config", "", "Path to config file (default: standard search order)")
+	cmd.Flags().String("port", "53", "Port for DNS server")
+	cmd.Flags().String("apiport", "8080", "Port for the REST API")
+	cmd.Flags().Bool("api", false, "Enable the REST API")
+	cmd.Flags().String("dnsservers", "", "Path to dnsservers.json file (overrides config)")
+	cmd.Flags().String("dnsrecords", "", "Path to dnsrecords.json file (overrides config)")
+	cmd.Flags().String("cache", "", "Path to dnscache.json file (overrides config)")
+	cmd.Flags().String("server-socket", defaultSocketPath, "Path to UNIX domain socket for the daemon listener")
+	cmd.Flags().String("server-tcp", defaultTCPTerminalAddr, "TCP address for remote TUI clients")
+}
+
+// applyFlags puts the values of the flags that were given over the config, and returns the names of the settings it
+// changed. Settings without a flag keep the value from the config file.
+func applyFlags(cmd *cobra.Command, cfg *config.Config, cwd string) []string {
+	var changed []string
+	text := func(flag, setting string, set func(string)) {
+		if !cmd.Flags().Changed(flag) {
+			return
+		}
+		if v, err := cmd.Flags().GetString(flag); err == nil {
+			set(strings.TrimSpace(v))
+			changed = append(changed, setting)
+		}
+	}
+	text("port", "port", func(v string) { cfg.DNSPort = v })
+	text("apiport", "apiport", func(v string) { cfg.RESTPort = v })
+	text("server-socket", "server_socket", func(v string) { cfg.ClientSocketPath = v })
+	text("server-tcp", "server_tcp", func(v string) { cfg.ClientTCPAddress = v })
+	path := func(flag, setting string, set func(string)) {
+		if v, err := cmd.Flags().GetString(flag); err == nil && strings.TrimSpace(v) != "" {
+			text(flag, setting, set)
+		}
+	}
+	path("dnsservers", "file_locations.dnsservers", func(v string) {
+		cfg.FileLocations.DNSServerFile = resolveDataPath(v, "dnsservers.json", cwd)
+	})
+	path("dnsrecords", "file_locations.dnsrecords", func(v string) {
+		cfg.FileLocations.RecordsSource = &config.RecordsSourceConfig{Type: config.RecordsSourceFile, Location: resolveDataPath(v, "dnsrecords.json", cwd)}
+	})
+	path("cache", "file_locations.cache", func(v string) {
+		cfg.FileLocations.CacheFile = resolveDataPath(v, "dnscache.json", cwd)
+	})
+	if cmd.Flags().Changed("api") {
+		if v, err := cmd.Flags().GetBool("api"); err == nil {
+			cfg.APIEnabled = v
+			changed = append(changed, "api")
+		}
+	}
+	return changed
 }
 
 func normalizeTCPAddress(addr string) string {
@@ -173,14 +241,9 @@ func runServer(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	dnsservers, _ := cmd.Flags().GetString("dnsservers")
-	dnsrecords, _ := cmd.Flags().GetString("dnsrecords")
-	cache, _ := cmd.Flags().GetString("cache")
-	loadedCfg.Config.FileLocations.DNSServerFile = resolveDataPath(dnsservers, "dnsservers.json", cwd)
-	if dnsrecords != "" {
-		loadedCfg.Config.FileLocations.RecordsSource = &config.RecordsSourceConfig{Type: config.RecordsSourceFile, Location: resolveDataPath(dnsrecords, "dnsrecords.json", cwd)}
-	}
-	loadedCfg.Config.FileLocations.CacheFile = resolveDataPath(cache, "dnscache.json", cwd)
+	fileCfg := loadedCfg.Config
+	overridden := applyFlags(cmd, &loadedCfg.Config, cwd)
+	data.SetFlagOverrides(fileCfg, loadedCfg.Config, overridden)
 	data.SetConfig(loadedCfg)
 
 	logCfg := loadedCfg.Config.Log
@@ -200,50 +263,15 @@ func runServer(cmd *cobra.Command, args []string) error {
 	dnsData := data.GetInstance()
 	settings := dnsData.GetResolverSettings()
 
-	port := settings.DNSPort
-	if cmd.Flags().Changed("port") {
-		if v, err := cmd.Flags().GetString("port"); err == nil {
-			port = v
-		}
-	}
-
-	serverSocket := settings.ClientSocketPath
-	if cmd.Flags().Changed("server-socket") {
-		if v, err := cmd.Flags().GetString("server-socket"); err == nil {
-			serverSocket = v
-		}
-	}
-
-	serverTCP := settings.ClientTCPAddress
-	if cmd.Flags().Changed("server-tcp") {
-		if v, err := cmd.Flags().GetString("server-tcp"); err == nil {
-			serverTCP = v
-		}
-	}
-
+	port := strings.TrimSpace(settings.DNSPort)
+	serverSocket := strings.TrimSpace(settings.ClientSocketPath)
+	serverTCP := normalizeTCPAddress(settings.ClientTCPAddress)
 	apiMode := settings.APIEnabled
-	if cmd.Flags().Changed("api") {
-		if v, err := cmd.Flags().GetBool("api"); err == nil {
-			apiMode = v
-		}
-	}
+	apiport := strings.TrimSpace(settings.RESTPort)
 
-	apiport := settings.RESTPort
-	if cmd.Flags().Changed("apiport") {
-		if v, err := cmd.Flags().GetString("apiport"); err == nil {
-			apiport = v
-		}
-	}
-
-	port = strings.TrimSpace(port)
-	serverSocket = strings.TrimSpace(serverSocket)
-	serverTCP = strings.TrimSpace(serverTCP)
-	apiport = strings.TrimSpace(apiport)
-
-	normalisedTCP := normalizeTCPAddress(serverTCP)
 	appState.UpdateListener(func(info *daemon.ListenerSettings) {
 		info.ClientSocketPath = serverSocket
-		info.ClientTCPAddress = normalisedTCP
+		info.ClientTCPAddress = serverTCP
 		info.DNSPort = port
 		info.APIPort = apiport
 		info.APIEndpoint = ""
@@ -259,13 +287,6 @@ func runServer(cmd *cobra.Command, args []string) error {
 	if !apiMode {
 		appState.SetAPIRunning(false)
 	}
-
-	settings.DNSPort = port
-	settings.ClientSocketPath = serverSocket
-	settings.ClientTCPAddress = normalisedTCP
-	settings.APIEnabled = apiMode
-	settings.RESTPort = apiport
-	dnsData.UpdateSettingsInMemory(settings)
 
 	if settings.DNSRateLimitPerIP > 0 {
 		burst := settings.DNSRateLimitBurst
@@ -467,8 +488,17 @@ func runServer(cmd *cobra.Command, args []string) error {
 	clusterMgr := cluster.NewManager(loadedCfg.WriteConfigPath(), dnsData, dnsLogger)
 	cluster.SetGlobalManager(clusterMgr)
 	sCluster := dnsData.GetResolverSettings()
-	if err := clusterMgr.Start(clusterCtx, sCluster); err != nil && dnsLogger != nil {
-		dnsLogger.Warn("cluster: start failed", "error", err)
+	var clusterTrack *daemon.ListenerHandle
+	if sCluster.ClusterEnabled {
+		clusterTrack = appState.TrackListener(daemon.ListenerCluster, normalizeTCPAddress(clusterListenAddr(sCluster)))
+	}
+	if err := clusterMgr.Start(clusterCtx, sCluster); err != nil {
+		clusterTrack.Done(err)
+		if dnsLogger != nil {
+			dnsLogger.Warn("cluster: start failed", "error", err)
+		}
+	} else {
+		clusterTrack.Up()
 	}
 	if sCluster.ClusterEnabled {
 		data.SetClusterRecordsNotify(clusterMgr.NotifyLocalRecordsChanged)
@@ -533,4 +563,11 @@ func runServer(cmd *cobra.Command, args []string) error {
 		_ = syscall.Unlink(serverSocket)
 	}
 	return nil
+}
+
+func clusterListenAddr(cfg config.Config) string {
+	if a := strings.TrimSpace(cfg.ClusterListenAddr); a != "" {
+		return a
+	}
+	return ":7946"
 }

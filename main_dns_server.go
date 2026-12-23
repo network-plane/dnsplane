@@ -53,10 +53,15 @@ func startDNSServer(state *daemon.State, port string) (<-chan struct{}, <-chan e
 
 	dnsLogger.Info("Starting DNS servers", "udp", udpServer.Addr, "tcp", tcpServer.Addr)
 
+	udpTrack := state.TrackListener(daemon.ListenerDNSUDP, normalizeTCPAddress(dnsAddr))
+	tcpTrack := state.TrackListener(daemon.ListenerDNSTCP, normalizeTCPAddress(dnsAddr))
+	tcpServer.NotifyStartedFunc = tcpTrack.Up
+
 	startedCh := make(chan struct{})
 	errCh := make(chan error, 2)
 	var once sync.Once
 	udpServer.NotifyStartedFunc = func() {
+		udpTrack.Up()
 		once.Do(func() {
 			state.SetServerStatus(true)
 			stats := dnsData.GetStats()
@@ -68,7 +73,9 @@ func startDNSServer(state *daemon.State, port string) (<-chan struct{}, <-chan e
 
 	go func() {
 		defer state.NotifyStopped()
-		if err := udpServer.ListenAndServe(); err != nil {
+		err := udpServer.ListenAndServe()
+		udpTrack.Done(err)
+		if err != nil {
 			state.SetServerStatus(false)
 			select {
 			case errCh <- err:
@@ -79,7 +86,9 @@ func startDNSServer(state *daemon.State, port string) (<-chan struct{}, <-chan e
 		state.SetServerStatus(false)
 	}()
 	go func() {
-		if err := tcpServer.ListenAndServe(); err != nil {
+		err := tcpServer.ListenAndServe()
+		tcpTrack.Done(err)
+		if err != nil {
 			state.SetServerStatus(false)
 			select {
 			case errCh <- err:

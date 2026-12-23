@@ -42,6 +42,9 @@ type State struct {
 
 	apiRunning atomic.Bool
 
+	trackedMu sync.Mutex
+	tracked   map[string]*trackedListener
+
 	tuiSessionMu   sync.Mutex
 	tuiClientMu    sync.Mutex
 	tuiClientConn  net.Conn

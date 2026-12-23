@@ -260,12 +260,25 @@ func (l *Loaded) WriteConfigPath() string {
 // Load resolves the dnsplane configuration file, creating a default one if
 // necessary, and returns the parsed configuration alongside metadata.
 func Load() (*Loaded, error) {
+	return load(false)
+}
+
+// LoadReadOnly finds and parses the same configuration as Load (empty path) or LoadFromPath, without creating,
+// migrating or writing any file. When no file exists it returns the defaults that would be written, with Created set.
+func LoadReadOnly(path string) (*Loaded, error) {
+	if strings.TrimSpace(path) == "" {
+		return load(true)
+	}
+	return loadFromPath(path, true)
+}
+
+func load(readOnly bool) (*Loaded, error) {
 	dirs, err := candidateSearchPaths()
 	if err != nil {
 		return nil, err
 	}
 	for _, dir := range dirs {
-		loaded, err := resolveLoadedConfig(dir, "")
+		loaded, err := resolveLoadedConfig(dir, "", readOnly)
 		if err == nil {
 			return loaded, nil
 		}
@@ -274,7 +287,7 @@ func Load() (*Loaded, error) {
 		}
 	}
 	if fileExists(legacyEtcConfig()) {
-		loaded, err := tryLoadFromResolvedPath(legacyEtcConfig())
+		loaded, err := tryLoadFromResolvedPath(legacyEtcConfig(), readOnly)
 		if err == nil {
 			return loaded, nil
 		}
@@ -287,7 +300,7 @@ func Load() (*Loaded, error) {
 	if err != nil {
 		return nil, fmt.Errorf("config: determine working directory: %w", err)
 	}
-	return createDefaultInDir(defaultDir)
+	return createDefaultInDir(defaultDir, readOnly)
 }
 
 // resolveConfigInput returns the directory or explicit config file path.
@@ -323,6 +336,10 @@ func isStandardConfigName(p string) bool {
 // config at that path if the file does not exist. Path may be a directory
 // (then config is path/dnsplane.yaml) or a file path (then that file is used).
 func LoadFromPath(path string) (*Loaded, error) {
+	return loadFromPath(path, false)
+}
+
+func loadFromPath(path string, readOnly bool) (*Loaded, error) {
 	path = strings.TrimSpace(path)
 	if path == "" {
 		return nil, fmt.Errorf("config: path is empty")
@@ -332,34 +349,34 @@ func LoadFromPath(path string) (*Loaded, error) {
 		return nil, err
 	}
 	if isDir {
-		loaded, loadErr := resolveLoadedConfig(resolved, "")
+		loaded, loadErr := resolveLoadedConfig(resolved, "", readOnly)
 		if loadErr == nil {
 			return loaded, nil
 		}
 		if !errors.Is(loadErr, os.ErrNotExist) {
 			return nil, loadErr
 		}
-		return createDefaultInDir(resolved)
+		return createDefaultInDir(resolved, readOnly)
 	}
 	dir := filepath.Dir(resolved)
 	if isStandardConfigName(resolved) {
-		loaded, loadErr := resolveLoadedConfig(dir, resolved)
+		loaded, loadErr := resolveLoadedConfig(dir, resolved, readOnly)
 		if loadErr == nil {
 			return loaded, nil
 		}
 		if !errors.Is(loadErr, os.ErrNotExist) {
 			return nil, loadErr
 		}
-		return createDefaultInDir(dir)
+		return createDefaultInDir(dir, readOnly)
 	}
-	loaded, err := tryLoadFromResolvedPath(resolved)
+	loaded, err := tryLoadFromResolvedPath(resolved, readOnly)
 	if err == nil {
 		return loaded, nil
 	}
 	if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	return createDefaultInDir(dir)
+	return createDefaultInDir(dir, readOnly)
 }
 
 // Read loads and normalises configuration from the specified path without
@@ -877,6 +894,48 @@ func (c *Config) UnmarshalJSON(data []byte) error {
 	}
 	if r, ok := raw["axfr_allowed_networks"]; ok {
 		_ = json.Unmarshal(r, &c.AXFRAllowedNetworks)
+	}
+	for key, field := range map[string]any{
+		"dns_bind":                        &c.DNSBind,
+		"api_bind":                        &c.APIBind,
+		"api_tls_cert":                    &c.APITLSCertFile,
+		"api_tls_key":                     &c.APITLSKeyFile,
+		"api_rate_limit_rps":              &c.APIRateLimitPerIP,
+		"api_rate_limit_burst":            &c.APIRateLimitBurst,
+		"dns_rate_limit_rps":              &c.DNSRateLimitPerIP,
+		"dns_rate_limit_burst":            &c.DNSRateLimitBurst,
+		"dns_amplification_max_ratio":     &c.DNSAmplificationMaxRatio,
+		"fallback_server_transport":       &c.FallbackServerTransport,
+		"dot_enabled":                     &c.DOTEnabled,
+		"dot_bind":                        &c.DOTBind,
+		"dot_port":                        &c.DOTPort,
+		"dot_cert_file":                   &c.DOTCertFile,
+		"dot_key_file":                    &c.DOTKeyFile,
+		"doh_enabled":                     &c.DOHEnabled,
+		"doh_bind":                        &c.DOHBind,
+		"doh_port":                        &c.DOHPort,
+		"doh_path":                        &c.DOHPath,
+		"doh_cert_file":                   &c.DOHCertFile,
+		"doh_key_file":                    &c.DOHKeyFile,
+		"dns_response_limit_mode":         &c.DNSResponseLimitMode,
+		"dns_sliding_window_seconds":      &c.DNSSlidingWindowSeconds,
+		"dns_max_responses_per_ip_window": &c.DNSMaxResponsesPerIPWindow,
+		"dns_rrl_max_per_bucket":          &c.DNSRRLMaxPerBucket,
+		"dns_rrl_window_seconds":          &c.DNSRRLWindowSeconds,
+		"dns_rrl_slip":                    &c.DNSRRLSlip,
+		"dnssec_validate":                 &c.DNSSECValidate,
+		"dnssec_validate_strict":          &c.DNSSECValidateStrict,
+		"dnssec_trust_anchor_file":        &c.DNSSECTrustAnchorFile,
+		"dnssec_sign_enabled":             &c.DNSSECSignEnabled,
+		"dnssec_sign_zone":                &c.DNSSECSignZone,
+		"dnssec_sign_key_file":            &c.DNSSECSignKeyFile,
+		"dnssec_sign_private_key_file":    &c.DNSSECSignPrivateKeyFile,
+		"dns_refuse_any":                  &c.DNSRefuseANY,
+		"dns_max_edns_udp_payload":        &c.DNSMaxEDNSUDPPayload,
+	} {
+		if r, ok := raw[key]; ok {
+			_ = json.Unmarshal(r, field)
+		}
 	}
 	return nil
 }

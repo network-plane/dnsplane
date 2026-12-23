@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -16,6 +17,7 @@ import (
 
 	"dnsplane/abuse"
 	"dnsplane/config"
+	"dnsplane/daemon"
 	"dnsplane/data"
 	"dnsplane/dnsrecords"
 	"dnsplane/dnsserve"
@@ -100,33 +102,57 @@ func handleRequestProto(w dns.ResponseWriter, request *dns.Msg, proto string) {
 	}()
 }
 
+var errNoTLSFiles = errors.New("enabled, but the certificate or key file is not set")
+
+func listenAddrOrDefault(bind, port, defaultPort string) string {
+	port = strings.TrimSpace(port)
+	if port == "" {
+		port = defaultPort
+	}
+	if bind = strings.TrimSpace(bind); bind != "" {
+		return net.JoinHostPort(bind, port)
+	}
+	return ":" + port
+}
+
+func dotListenAddr(st config.Config) string {
+	return listenAddrOrDefault(st.DOTBind, st.DOTPort, "853")
+}
+
+func dohListenAddr(st config.Config) string {
+	return listenAddrOrDefault(st.DOHBind, st.DOHPort, "8443")
+}
+
 func startInboundDNSListeners(stopCh <-chan struct{}) {
 	st := data.GetInstance().GetResolverSettings()
-	if st.DOTEnabled && strings.TrimSpace(st.DOTCertFile) != "" && strings.TrimSpace(st.DOTKeyFile) != "" {
-		go runDotServer(stopCh, st)
+	if st.DOTEnabled {
+		track := appState.TrackListener(daemon.ListenerDoT, normalizeTCPAddress(dotListenAddr(st)))
+		if strings.TrimSpace(st.DOTCertFile) != "" && strings.TrimSpace(st.DOTKeyFile) != "" {
+			go runDotServer(stopCh, st, track)
+		} else {
+			track.Done(errNoTLSFiles)
+		}
 	}
-	if st.DOHEnabled && strings.TrimSpace(st.DOHCertFile) != "" && strings.TrimSpace(st.DOHKeyFile) != "" {
-		go runDoHServer(stopCh, st)
+	if st.DOHEnabled {
+		track := appState.TrackListener(daemon.ListenerDoH, normalizeTCPAddress(dohListenAddr(st)))
+		if strings.TrimSpace(st.DOHCertFile) != "" && strings.TrimSpace(st.DOHKeyFile) != "" {
+			go runDoHServer(stopCh, st, track)
+		} else {
+			track.Done(errNoTLSFiles)
+		}
 	}
 }
 
-func runDotServer(stopCh <-chan struct{}, st config.Config) {
+func runDotServer(stopCh <-chan struct{}, st config.Config, track *daemon.ListenerHandle) {
 	cert, err := tls.LoadX509KeyPair(st.DOTCertFile, st.DOTKeyFile)
 	if err != nil {
+		track.Done(err)
 		if dnsLogger != nil {
 			dnsLogger.Error("DoT TLS load failed", "error", err)
 		}
 		return
 	}
-	port := strings.TrimSpace(st.DOTPort)
-	if port == "" {
-		port = "853"
-	}
-	bind := strings.TrimSpace(st.DOTBind)
-	addr := ":" + port
-	if bind != "" {
-		addr = net.JoinHostPort(bind, port)
-	}
+	addr := dotListenAddr(st)
 	mux := dns.NewServeMux()
 	mux.HandleFunc(".", func(w dns.ResponseWriter, r *dns.Msg) {
 		handleRequestProto(w, r, dnsserve.ProtoDoT)
@@ -138,12 +164,16 @@ func runDotServer(stopCh <-chan struct{}, st config.Config) {
 		Handler:      mux,
 		ReadTimeout:  5 * time.Second,
 		WriteTimeout: 5 * time.Second,
+
+		NotifyStartedFunc: track.Up,
 	}
 	if dnsLogger != nil {
 		dnsLogger.Info("Starting DoT listener", "addr", addr)
 	}
 	go func() {
-		if err := srv.ListenAndServe(); err != nil && dnsLogger != nil {
+		err := srv.ListenAndServe()
+		track.Done(err)
+		if err != nil && dnsLogger != nil {
 			dnsLogger.Error("DoT server stopped", "error", err)
 		}
 	}()
@@ -155,11 +185,7 @@ func runDotServer(stopCh <-chan struct{}, st config.Config) {
 	}()
 }
 
-func runDoHServer(stopCh <-chan struct{}, st config.Config) {
-	port := strings.TrimSpace(st.DOHPort)
-	if port == "" {
-		port = "8443"
-	}
+func runDoHServer(stopCh <-chan struct{}, st config.Config, track *daemon.ListenerHandle) {
 	path := strings.TrimSpace(st.DOHPath)
 	if path == "" {
 		path = "/dns-query"
@@ -167,11 +193,7 @@ func runDoHServer(stopCh <-chan struct{}, st config.Config) {
 	if !strings.HasPrefix(path, "/") {
 		path = "/" + path
 	}
-	bind := strings.TrimSpace(st.DOHBind)
-	addr := ":" + port
-	if bind != "" {
-		addr = net.JoinHostPort(bind, port)
-	}
+	addr := dohListenAddr(st)
 	mux := http.NewServeMux()
 	mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
 		doHHandler(w, r, path)
@@ -186,7 +208,17 @@ func runDoHServer(stopCh <-chan struct{}, st config.Config) {
 		dnsLogger.Info("Starting DoH listener", "addr", addr, "path", path)
 	}
 	go func() {
-		if err := srv.ListenAndServeTLS(st.DOHCertFile, st.DOHKeyFile); err != nil && err != http.ErrServerClosed && dnsLogger != nil {
+		ln, err := net.Listen("tcp", addr)
+		if err == nil {
+			track.Up()
+			err = srv.ServeTLS(ln, st.DOHCertFile, st.DOHKeyFile)
+			_ = ln.Close()
+		}
+		if errors.Is(err, http.ErrServerClosed) {
+			err = nil
+		}
+		track.Done(err)
+		if err != nil && dnsLogger != nil {
 			dnsLogger.Error("DoH server stopped", "error", err)
 		}
 	}()

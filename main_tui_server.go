@@ -75,6 +75,7 @@ func stopClientTCPListener(log *slog.Logger) {
 		return
 	}
 	_ = l.Close()
+	appState.MarkListenerStopped(daemon.ListenerClientTCP)
 	if log != nil {
 		log.Info("TCP TUI listener stopped")
 	}
@@ -97,13 +98,16 @@ func startUnixSocketListener(socketPath string, log *slog.Logger) (net.Listener,
 			return nil, fmt.Errorf("create socket directory: %w", err)
 		}
 	}
+	track := appState.TrackListener(daemon.ListenerClientSocket, socketPath)
 	if err := syscall.Unlink(socketPath); err != nil && !os.IsNotExist(err) {
 		return nil, fmt.Errorf("remove unix socket: %w", err)
 	}
 	listener, err := net.Listen("unix", socketPath)
 	if err != nil {
+		track.Done(err)
 		return nil, err
 	}
+	track.Up()
 	if log != nil {
 		log.Info("Listening on UNIX socket", "path", socketPath)
 	}
@@ -111,10 +115,13 @@ func startUnixSocketListener(socketPath string, log *slog.Logger) (net.Listener,
 }
 
 func startTCPTerminalListener(address string, log *slog.Logger) (net.Listener, error) {
+	track := appState.TrackListener(daemon.ListenerClientTCP, address)
 	listener, err := net.Listen("tcp", address)
 	if err != nil {
+		track.Done(err)
 		return nil, err
 	}
+	track.Up()
 	if log != nil {
 		log.Info("Listening on TCP address for TUI clients", "address", address)
 	}
@@ -157,6 +164,12 @@ func serveInteractiveSession(conn net.Conn, log *slog.Logger) {
 	clientLine, _ := bufio.NewReader(conn).ReadString('\n')
 	_ = conn.SetReadDeadline(time.Time{})
 	clientLine = strings.TrimSpace(clientLine)
+
+	// Answered before the session lock, so it works while a client is connected.
+	if clientLine == statusRequestCmd {
+		writeStatusReply(conn, log)
+		return
+	}
 
 	tuiLock := appState.TUISessionMutex()
 	if strings.TrimSpace(clientLine) == tuiClientKillCmd {

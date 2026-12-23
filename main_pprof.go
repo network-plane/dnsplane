@@ -5,11 +5,15 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/pprof"
 	"sync"
 	"time"
+
+	"dnsplane/daemon"
 )
 
 var (
@@ -39,11 +43,21 @@ func startPprof(addr string, logger *slog.Logger) {
 		IdleTimeout:       120 * time.Second,
 	}
 	pprofServer = srv
+	track := appState.TrackListener(daemon.ListenerPprof, addr)
 	go func() {
 		if logger != nil {
 			logger.Info("pprof HTTP server listening (go tool pprof http://HOST/debug/pprof/)", "addr", addr)
 		}
-		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		ln, err := net.Listen("tcp", addr)
+		if err == nil {
+			track.Up()
+			err = srv.Serve(ln)
+		}
+		if errors.Is(err, http.ErrServerClosed) {
+			err = nil
+		}
+		track.Done(err)
+		if err != nil {
 			if logger != nil {
 				logger.Error("pprof server exited", "error", err)
 			}
