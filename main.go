@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -104,6 +105,11 @@ func resolveDataPath(value, defaultFileName, cwd string) string {
 	return value
 }
 
+// exitCode is returned by commands that have printed their own result and only need an exit status.
+type exitCode int
+
+func (c exitCode) Error() string { return fmt.Sprintf("exit status %d", int(c)) }
+
 func main() {
 	if mousetrap.StartedByExplorer() {
 		fmt.Fprintln(os.Stderr, "Please check the configuration in the repo.")
@@ -112,6 +118,10 @@ func main() {
 	rootCmd.Version = fmt.Sprintf("DNS Resolver %s", appVersion)
 	rootCmd.SetVersionTemplate("{{.Version}}\n")
 	if err := rootCmd.Execute(); err != nil {
+		var code exitCode
+		if errors.As(err, &code) { // the command already printed its result
+			os.Exit(int(code))
+		}
 		slog.Default().Error("command failed", "error", err)
 		os.Exit(1)
 	}
@@ -142,6 +152,8 @@ The server can be given as:
 	serverCmd.Flags().String("cache", "", "Path to dnscache.json file (overrides config)")
 	serverCmd.Flags().String("server-socket", defaultSocketPath, "Path to UNIX domain socket for the daemon listener")
 	serverCmd.Flags().String("server-tcp", defaultTCPTerminalAddr, "TCP address for remote TUI clients")
+
+	initServerStatusCmd()
 
 	// Client flags
 	clientCmd.Flags().String("log-file", "", "Path to log file or directory for client (writes dnsplaneclient.log when set)")

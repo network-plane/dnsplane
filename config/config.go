@@ -260,12 +260,25 @@ func (l *Loaded) WriteConfigPath() string {
 // Load resolves the dnsplane configuration file, creating a default one if
 // necessary, and returns the parsed configuration alongside metadata.
 func Load() (*Loaded, error) {
+	return load(false)
+}
+
+// LoadReadOnly finds and parses the same configuration as Load (empty path) or LoadFromPath, without creating,
+// migrating or writing any file. When no file exists it returns the defaults that would be written, with Created set.
+func LoadReadOnly(path string) (*Loaded, error) {
+	if strings.TrimSpace(path) == "" {
+		return load(true)
+	}
+	return loadFromPath(path, true)
+}
+
+func load(readOnly bool) (*Loaded, error) {
 	dirs, err := candidateSearchPaths()
 	if err != nil {
 		return nil, err
 	}
 	for _, dir := range dirs {
-		loaded, err := resolveLoadedConfig(dir, "")
+		loaded, err := resolveLoadedConfig(dir, "", readOnly)
 		if err == nil {
 			return loaded, nil
 		}
@@ -274,7 +287,7 @@ func Load() (*Loaded, error) {
 		}
 	}
 	if fileExists(legacyEtcConfig()) {
-		loaded, err := tryLoadFromResolvedPath(legacyEtcConfig())
+		loaded, err := tryLoadFromResolvedPath(legacyEtcConfig(), readOnly)
 		if err == nil {
 			return loaded, nil
 		}
@@ -287,7 +300,7 @@ func Load() (*Loaded, error) {
 	if err != nil {
 		return nil, fmt.Errorf("config: determine working directory: %w", err)
 	}
-	return createDefaultInDir(defaultDir)
+	return createDefaultInDir(defaultDir, readOnly)
 }
 
 // resolveConfigInput returns the directory or explicit config file path.
@@ -323,6 +336,10 @@ func isStandardConfigName(p string) bool {
 // config at that path if the file does not exist. Path may be a directory
 // (then config is path/dnsplane.yaml) or a file path (then that file is used).
 func LoadFromPath(path string) (*Loaded, error) {
+	return loadFromPath(path, false)
+}
+
+func loadFromPath(path string, readOnly bool) (*Loaded, error) {
 	path = strings.TrimSpace(path)
 	if path == "" {
 		return nil, fmt.Errorf("config: path is empty")
@@ -332,34 +349,34 @@ func LoadFromPath(path string) (*Loaded, error) {
 		return nil, err
 	}
 	if isDir {
-		loaded, loadErr := resolveLoadedConfig(resolved, "")
+		loaded, loadErr := resolveLoadedConfig(resolved, "", readOnly)
 		if loadErr == nil {
 			return loaded, nil
 		}
 		if !errors.Is(loadErr, os.ErrNotExist) {
 			return nil, loadErr
 		}
-		return createDefaultInDir(resolved)
+		return createDefaultInDir(resolved, readOnly)
 	}
 	dir := filepath.Dir(resolved)
 	if isStandardConfigName(resolved) {
-		loaded, loadErr := resolveLoadedConfig(dir, resolved)
+		loaded, loadErr := resolveLoadedConfig(dir, resolved, readOnly)
 		if loadErr == nil {
 			return loaded, nil
 		}
 		if !errors.Is(loadErr, os.ErrNotExist) {
 			return nil, loadErr
 		}
-		return createDefaultInDir(dir)
+		return createDefaultInDir(dir, readOnly)
 	}
-	loaded, err := tryLoadFromResolvedPath(resolved)
+	loaded, err := tryLoadFromResolvedPath(resolved, readOnly)
 	if err == nil {
 		return loaded, nil
 	}
 	if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	return createDefaultInDir(dir)
+	return createDefaultInDir(dir, readOnly)
 }
 
 // Read loads and normalises configuration from the specified path without

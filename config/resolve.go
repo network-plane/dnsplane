@@ -26,8 +26,9 @@ func nagf(format string, args ...any) {
 }
 
 // resolveLoadedConfig picks read/write paths in dir, handles JSON→YAML migration and startup nags.
+// readOnly writes nothing and prints nothing (used by LoadReadOnly).
 // userPath is the path the operator passed (--config) or the candidate file path from search; empty when probing a dir only.
-func resolveLoadedConfig(dir, userPath string) (*Loaded, error) {
+func resolveLoadedConfig(dir, userPath string, readOnly bool) (*Loaded, error) {
 	dir = filepath.Clean(dir)
 	yamlPath, ymlPath, jsonPath := configPathsInDir(dir)
 	writePath := yamlPath
@@ -46,10 +47,10 @@ func resolveLoadedConfig(dir, userPath string) (*Loaded, error) {
 	userJSON := strings.HasSuffix(strings.ToLower(userPath), ".json")
 
 	if readYAML != "" {
-		if jsonExists {
+		if jsonExists && !readOnly {
 			nagf("config: using %s; leftover %s is ignored (remove it or pass --config %s)", readYAML, jsonPath, readYAML)
 		}
-		if userJSON && filepath.Clean(userPath) == jsonPath {
+		if userJSON && filepath.Clean(userPath) == jsonPath && !readOnly {
 			nagf("config: --config points at %s; using %s. Pass --config %s", jsonPath, readYAML, readYAML)
 		}
 		cfg, err := readConfig(readYAML)
@@ -66,6 +67,9 @@ func resolveLoadedConfig(dir, userPath string) (*Loaded, error) {
 			return nil, fmt.Errorf("config: failed to read %s: %w", jsonPath, err)
 		}
 		cfg.applyDefaults(dir)
+		if readOnly {
+			return &Loaded{Path: jsonPath, WritePath: writePath, Config: *cfg}, nil
+		}
 		if err := writeConfig(writePath, cfg); err != nil {
 			return nil, err
 		}
@@ -79,7 +83,13 @@ func resolveLoadedConfig(dir, userPath string) (*Loaded, error) {
 	return nil, os.ErrNotExist
 }
 
-func createDefaultInDir(dir string) (*Loaded, error) {
+func createDefaultInDir(dir string, readOnly bool) (*Loaded, error) {
+	if readOnly {
+		yamlPath, _, _ := configPathsInDir(dir)
+		cfg := defaultConfig(dir)
+		cfg.applyDefaults(dir)
+		return &Loaded{Path: yamlPath, WritePath: yamlPath, Created: true, Config: *cfg}, nil
+	}
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return nil, fmt.Errorf("config: ensure config directory %s: %w", dir, err)
 	}
@@ -92,10 +102,10 @@ func createDefaultInDir(dir string) (*Loaded, error) {
 	return &Loaded{Path: yamlPath, WritePath: yamlPath, Created: true, Config: *defaultCfg}, nil
 }
 
-func tryLoadFromResolvedPath(configPath string) (*Loaded, error) {
+func tryLoadFromResolvedPath(configPath string, readOnly bool) (*Loaded, error) {
 	configPath = filepath.Clean(strings.TrimSpace(configPath))
 	dir := filepath.Dir(configPath)
-	loaded, err := resolveLoadedConfig(dir, configPath)
+	loaded, err := resolveLoadedConfig(dir, configPath, readOnly)
 	if err == nil {
 		return loaded, nil
 	}
@@ -115,7 +125,9 @@ func tryLoadFromResolvedPath(configPath string) (*Loaded, error) {
 			yamlPath, _, _ := configPathsInDir(dir)
 			if fileExists(yamlPath) {
 				wp = yamlPath
-				nagf("config: using %s instead of %s", yamlPath, configPath)
+				if !readOnly {
+					nagf("config: using %s instead of %s", yamlPath, configPath)
+				}
 			}
 		}
 		return &Loaded{Path: configPath, WritePath: wp, Config: *cfg}, nil

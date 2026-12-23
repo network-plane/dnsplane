@@ -134,6 +134,12 @@ func currentConfig() config.Loaded {
 	return *configState
 }
 
+// ConfigPath returns the config file in use.
+func ConfigPath() string {
+	cfg := currentConfig()
+	return cfg.Path
+}
+
 func updateStoredConfig(cfgPath string, cfg config.Config) {
 	configStateMu.Lock()
 	defer configStateMu.Unlock()

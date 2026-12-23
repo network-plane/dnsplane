@@ -165,6 +165,12 @@ func serveInteractiveSession(conn net.Conn, log *slog.Logger) {
 	_ = conn.SetReadDeadline(time.Time{})
 	clientLine = strings.TrimSpace(clientLine)
 
+	// Answered before the session lock, so it works while a client is connected.
+	if clientLine == statusRequestCmd {
+		writeStatusReply(conn, log)
+		return
+	}
+
 	tuiLock := appState.TUISessionMutex()
 	if strings.TrimSpace(clientLine) == tuiClientKillCmd {
 		appState.DisconnectCurrentTUIClient()
