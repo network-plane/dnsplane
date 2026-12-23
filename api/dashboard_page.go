@@ -1257,7 +1257,7 @@ const dashboardHTML = `<!DOCTYPE html>
       if (isNaN(t)) return { main: '—', sub: iso };
       var now = Date.now();
       var secLeft = Math.floor((t - now) / 1000);
-      var loc = new Date(iso).toLocaleString();
+      var loc = fmtShortISO(iso);
       if (secLeft < 0) return { main: 'due', sub: loc };
       if (secLeft < 90) return { main: 'in ' + secLeft + 's', sub: loc };
       var m = Math.floor(secLeft / 60);
@@ -1279,7 +1279,10 @@ const dashboardHTML = `<!DOCTYPE html>
     }
     function fmtShortISO(iso) {
       if (!iso) return '—';
-      try { return new Date(iso).toLocaleString(); } catch (e) { return String(iso); }
+      const d = new Date(iso);
+      if (isNaN(d.getTime())) return String(iso);
+      const p = function(n) { return String(n).padStart(2, '0'); };
+      return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
     }
     let chartReplies, chartLatency;
     let dashboardTimer = null;
@@ -1588,7 +1591,7 @@ const dashboardHTML = `<!DOCTYPE html>
       for (let j = 0; j < out.length; j++) {
         const e = out[j];
         const ip = e.client_ip || '';
-        const at = e.at ? new Date(e.at).toLocaleString() : '—';
+        const at = fmtShortISO(e.at);
         const up = e.upstream ? String(e.upstream) : '';
         const enc = function(s) { return encodeURIComponent(String(s)); };
         h += '<tr>';
@@ -2131,7 +2134,7 @@ const dashboardHTML = `<!DOCTYPE html>
           else subBits.push('every ' + Math.round(iv / 60) + 'm');
         }
         if (ci.last_compact_rfc3339) {
-          var lr = 'last ' + new Date(ci.last_compact_rfc3339).toLocaleString();
+          var lr = 'last ' + fmtShortISO(ci.last_compact_rfc3339);
           if (ci.last_compact_removed != null) lr += ' (−' + ci.last_compact_removed + ')';
           subBits.push(lr);
         }
