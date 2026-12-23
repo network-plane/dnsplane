@@ -471,8 +471,17 @@ func runServer(cmd *cobra.Command, args []string) error {
 	clusterMgr := cluster.NewManager(loadedCfg.WriteConfigPath(), dnsData, dnsLogger)
 	cluster.SetGlobalManager(clusterMgr)
 	sCluster := dnsData.GetResolverSettings()
-	if err := clusterMgr.Start(clusterCtx, sCluster); err != nil && dnsLogger != nil {
-		dnsLogger.Warn("cluster: start failed", "error", err)
+	var clusterTrack *daemon.ListenerHandle
+	if sCluster.ClusterEnabled {
+		clusterTrack = appState.TrackListener(daemon.ListenerCluster, normalizeTCPAddress(clusterListenAddr(sCluster)))
+	}
+	if err := clusterMgr.Start(clusterCtx, sCluster); err != nil {
+		clusterTrack.Done(err)
+		if dnsLogger != nil {
+			dnsLogger.Warn("cluster: start failed", "error", err)
+		}
+	} else {
+		clusterTrack.Up()
 	}
 	if sCluster.ClusterEnabled {
 		data.SetClusterRecordsNotify(clusterMgr.NotifyLocalRecordsChanged)
@@ -537,4 +546,11 @@ func runServer(cmd *cobra.Command, args []string) error {
 		_ = syscall.Unlink(serverSocket)
 	}
 	return nil
+}
+
+func clusterListenAddr(cfg config.Config) string {
+	if a := strings.TrimSpace(cfg.ClusterListenAddr); a != "" {
+		return a
+	}
+	return ":7946"
 }

@@ -162,15 +162,24 @@ func Start(state *daemon.State, port string, opts *ListenOptions, registrar Rout
 	apiServerMu.Lock()
 	apiServer = srv
 	apiServerMu.Unlock()
+	track := state.TrackListener(daemon.ListenerAPI, addr)
 	go func() {
 		defer state.SetAPIRunning(false)
-		var err error
-		if strings.TrimSpace(opts.TLSCertFile) != "" && strings.TrimSpace(opts.TLSKeyFile) != "" {
-			err = srv.ListenAndServeTLS(opts.TLSCertFile, opts.TLSKeyFile)
-		} else {
-			err = srv.ListenAndServe()
+		ln, err := net.Listen("tcp", addr)
+		if err == nil {
+			track.Up()
+			if strings.TrimSpace(opts.TLSCertFile) != "" && strings.TrimSpace(opts.TLSKeyFile) != "" {
+				err = srv.ServeTLS(ln, opts.TLSCertFile, opts.TLSKeyFile)
+				_ = ln.Close()
+			} else {
+				err = srv.Serve(ln)
+			}
 		}
-		if err != nil && err != http.ErrServerClosed {
+		if errors.Is(err, http.ErrServerClosed) {
+			err = nil
+		}
+		track.Done(err)
+		if err != nil {
 			logAPIError(logger, "API server stopped with error", "error", err)
 		}
 	}()
