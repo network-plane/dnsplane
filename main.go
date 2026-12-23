@@ -121,6 +121,17 @@ func init() {
 	rootCmd.AddCommand(serverCmd, clientCmd)
 	defaultSocketPath = config.DefaultClientSocketPath()
 
+	clientCmd.Long = fmt.Sprintf(`Connect to a running dnsplane server (TUI client)
+
+The server can be given as:
+  (nothing)       the default socket, %s
+  /path/to/socket a UNIX socket path
+  host[:port]     a TCP address, port %s if not given`, defaultSocketPath, defaultClientTCPPort)
+	clientCmd.Example = `  dnsplane client
+  dnsplane client /path/to/dnsplane.socket
+  dnsplane client 192.168.178.22
+  dnsplane client 192.168.178.22:8053`
+
 	// Server flags
 	serverCmd.Flags().String("config", "", "Path to config file (default: standard search order)")
 	serverCmd.Flags().String("port", "53", "Port for DNS server")
