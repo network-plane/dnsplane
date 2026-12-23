@@ -21,3 +21,14 @@ Both use the same config and data paths under `/etc/dnsplane/` (`--config`, `--d
 Packages install the unit from `dnsplane.service.packaged` as `dnsplane.service` (see [packaging/README.md](../packaging/README.md)).
 
 When the service runs, it creates default `dnsplane.json` and JSON data files under `/etc/dnsplane/` if they are missing. Ensure the service user can write there on first start. For an unprivileged `dnsplane` user, data under `/var/lib/dnsplane`, and `User=` / `Group=` / `StateDirectory=`, see the comments in [`systemd/dnsplane.service`](../systemd/dnsplane.service) (same applies using `/usr/bin/dnsplane` in `ExecStart`).
+
+## Check and status
+
+Use the same flags as the `ExecStart` line of the unit:
+
+```bash
+sudo dnsplane server check --config /etc/dnsplane/dnsplane.yaml --server-socket /run/dnsplane/dnsplane.socket --dnsservers /etc/dnsplane/dnsservers.json --dnsrecords /etc/dnsplane/dnsrecords.json --cache /etc/dnsplane/dnscache.json
+sudo dnsplane server status
+```
+
+See [usage.md](usage.md) for what they show and their exit status.

@@ -15,22 +15,30 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// configJSON returns the file content as JSON, converting it when path is a YAML file.
+func configJSON(path string, data []byte) ([]byte, error) {
+	ext := strings.ToLower(filepath.Ext(path))
+	if ext != ".yaml" && ext != ".yml" {
+		return data, nil
+	}
+	var v any
+	if err := yaml.Unmarshal(data, &v); err != nil {
+		return nil, fmt.Errorf("config: parse %s: %w", path, err)
+	}
+	jsonData, err := json.Marshal(v)
+	if err != nil {
+		return nil, fmt.Errorf("config: parse %s: %w", path, err)
+	}
+	return jsonData, nil
+}
+
 func decodeConfigBytes(path string, data []byte) (*Config, error) {
 	if len(strings.TrimSpace(string(data))) == 0 {
 		return nil, fmt.Errorf("config: file %s is empty", path)
 	}
-	ext := strings.ToLower(filepath.Ext(path))
-	jsonData := data
-	if ext == ".yaml" || ext == ".yml" {
-		var v any
-		if err := yaml.Unmarshal(data, &v); err != nil {
-			return nil, fmt.Errorf("config: parse %s: %w", path, err)
-		}
-		var err error
-		jsonData, err = json.Marshal(v)
-		if err != nil {
-			return nil, fmt.Errorf("config: parse %s: %w", path, err)
-		}
+	jsonData, err := configJSON(path, data)
+	if err != nil {
+		return nil, err
 	}
 
 	var cfg Config

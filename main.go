@@ -142,17 +142,8 @@ The server can be given as:
   dnsplane client 192.168.178.22
   dnsplane client 192.168.178.22:8053`
 
-	// Server flags
-	serverCmd.Flags().String("config", "", "Path to config file (default: standard search order)")
-	serverCmd.Flags().String("port", "53", "Port for DNS server")
-	serverCmd.Flags().String("apiport", "8080", "Port for the REST API")
-	serverCmd.Flags().Bool("api", false, "Enable the REST API")
-	serverCmd.Flags().String("dnsservers", "", "Path to dnsservers.json file (overrides config)")
-	serverCmd.Flags().String("dnsrecords", "", "Path to dnsrecords.json file (overrides config)")
-	serverCmd.Flags().String("cache", "", "Path to dnscache.json file (overrides config)")
-	serverCmd.Flags().String("server-socket", defaultSocketPath, "Path to UNIX domain socket for the daemon listener")
-	serverCmd.Flags().String("server-tcp", defaultTCPTerminalAddr, "TCP address for remote TUI clients")
-
+	addServerFlags(serverCmd)
+	initServerCheckCmd()
 	initServerStatusCmd()
 
 	// Client flags
@@ -160,6 +151,20 @@ The server can be given as:
 	clientCmd.Flags().Bool("kill", false, "Disconnect the current TUI client and take over the session")
 
 	api.SetAppVersion(appVersion)
+}
+
+// addServerFlags adds the flags that decide what the server runs with. "server" and "server check" share them, so
+// check always tests what the server would use.
+func addServerFlags(cmd *cobra.Command) {
+	cmd.Flags().String("config", "", "Path to config file (default: standard search order)")
+	cmd.Flags().String("port", "53", "Port for DNS server")
+	cmd.Flags().String("apiport", "8080", "Port for the REST API")
+	cmd.Flags().Bool("api", false, "Enable the REST API")
+	cmd.Flags().String("dnsservers", "", "Path to dnsservers.json file (overrides config)")
+	cmd.Flags().String("dnsrecords", "", "Path to dnsrecords.json file (overrides config)")
+	cmd.Flags().String("cache", "", "Path to dnscache.json file (overrides config)")
+	cmd.Flags().String("server-socket", defaultSocketPath, "Path to UNIX domain socket for the daemon listener")
+	cmd.Flags().String("server-tcp", defaultTCPTerminalAddr, "TCP address for remote TUI clients")
 }
 
 // applyFlags puts the values of the flags that were given over the config, and returns the names of the settings it
