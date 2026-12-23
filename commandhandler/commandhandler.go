@@ -1799,7 +1799,7 @@ func handleServerLoad(args []string) {
 	}
 	dnsData := data.GetInstance()
 	settings := data.LoadSettings()
-	dnsData.UpdateSettings(settings)
+	dnsData.UpdateSettingsInMemory(settings)
 	fmt.Println("Server settings loaded.")
 }
 
@@ -2638,6 +2638,7 @@ func handleServerSet(args []string) {
 		return
 	}
 	dnsData.UpdateSettingsInMemory(settings)
+	data.SettingChangedByUser(setting)
 	cluster.GlobalRefreshPeerList()
 	fmt.Println(msg)
 	fmt.Println("Run 'server save' to persist the config to the config file.")

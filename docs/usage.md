@@ -41,7 +41,7 @@ The daemon keeps the resolver running, exposes a UNIX control socket for the TUI
 
 ## config and data file paths
 
-When you do not pass any path flags, dnsplane looks for `dnsplane.yaml` (then `dnsplane.yml`, then legacy `dnsplane.json`) in the executable directory, then `~/.config/dnsplane/`, then `/etc/dnsplane/`. If none is found, it creates YAML config and JSON data files in the **current directory only** (never in `/etc` or elsewhere). Legacy JSON-only configs are copied to YAML on startup; settings saves always write YAML. You can override paths with server flags:
+When you do not pass any path flags, dnsplane looks for `dnsplane.yaml` (then `dnsplane.yml`, then legacy `dnsplane.json`) in the executable directory, then `~/.config/dnsplane/`, then `/etc/dnsplane/`. If none is found, it creates YAML config and JSON data files in the **current directory only** (never in `/etc` or elsewhere). Legacy JSON-only configs are copied to YAML on startup; settings saves always write YAML. The paths in the config file are used unless you override them with server flags. Flags apply only to that run: they never change the config file, and `server save` in the TUI does not save them. The config file changes only when you save it (`server save`, or a `cluster` command that changes settings):
 
 ```bash
 ./dnsplane server --config ./myconfig.yaml --dnsrecords ./records.json --cache ./cache.json --dnsservers ./servers.json

@@ -807,21 +807,22 @@ func CreateFileIfNotExists(filename, content string) {
 	}
 }
 
-// LoadSettings reads the dnsplane.json file and returns the DNS server settings
+// LoadSettings reads the config file and returns its settings, with the command line flags still applied.
 func LoadSettings() DNSResolverSettings {
 	info := currentConfig()
 	cfg, err := config.Read(info.Path)
 	if err != nil {
 		fatalResolver("failed to read settings", "error", err)
 	}
-	updateStoredConfig(info.Path, *cfg)
-	return *cfg
+	running := withFlags(*cfg)
+	updateStoredConfig(info.Path, running)
+	return running
 }
 
-// SaveSettings saves the DNS server settings to the dnsplane.json file
+// SaveSettings saves the settings to the config file. Values that only came from command line flags are not saved.
 func SaveSettings(settings DNSResolverSettings) {
 	info := currentConfig()
-	if err := config.Save(info.WriteConfigPath(), settings); err != nil {
+	if err := config.Save(info.WriteConfigPath(), withoutFlags(settings)); err != nil {
 		fatalResolver("failed to save settings", "error", err)
 	}
 	updateStoredConfig(info.Path, settings)
